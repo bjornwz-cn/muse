@@ -16,8 +16,9 @@
 登记内容（只做这两项）：
 - P0 标签：upsert_file 登记文件 → attach_tags 写标签。标签种类只做
   scene + biztype（王震 2026-11-29 批准口径）：
-  - media 项：plan-item 的 tags 全是 scene（media 引擎 gen_media_tags
-    只产 scene：类目叶 + 照片/视频），置信度 0.7（提案口径）。
+  - media 项：0.3.0 起不再生成 scene 标签（照片/视频不再按内容分类，
+    2026-11-30 王震定）；tag_tuples 对 media 项返回 []。已登记的旧
+    标签保留在库内、可检索，不删除。
   - document 项：tags 里 BUSINESS_TYPES 词表命中的写 biztype（0.9）；
     年份不单列标签（年份本就是路径的一部分，目录 + scene 标签组合查）；
     机构名不登记（entity 暂缓，无 NER 来源）。
@@ -62,7 +63,8 @@ def tag_tuples(item, dst_path=""):
     只产 scene + biztype；年份与机构名丢弃（见模块 docstring）。
     供测试直接调用；register_moved_file 内部共用同一口径。
     plan-item 里 tags 丢失了 kind（只剩名字串），此处按来源还原：
-    media 引擎的 tags 全是 scene；文档引擎的 tags = biztype 词 + 机构名 + 年份。"""
+    0.3.0：media 项不再产标签（内容分类停用，scene 标签停止生成），
+    一律返回 []；文档引擎的 tags = biztype 词 + 机构名 + 年份。"""
     kind = _normalize_kind(
         item, dst_path or item.get("dst") or item.get("dst_path") or "")
     tags = item.get("tags") or []
@@ -71,15 +73,11 @@ def tag_tuples(item, dst_path=""):
             tags = json.loads(tags)
         except ValueError:
             tags = [tags]
-    out = []
     if kind == "media":
-        for name in tags:
-            name = str(name).strip()
-            if not name or name in ("待确认", "模糊"):
-                continue
-            out.append((name, "scene", 0.7, "auto"))
-        return out
+        # 0.3.0：照片/视频不再按内容分类，scene 标签停止生成。
+        return []
     # document：只留 biztype 词表命中的；年份、机构名、"家庭"分流标记都不要。
+    out = []
     for name in tags:
         name = str(name).strip()
         if not name:

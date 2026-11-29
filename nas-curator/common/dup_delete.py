@@ -141,6 +141,8 @@ def verify_kept_copy(src, kept_path, sha256, size, roots, *, ext=None):
             return False, "kept-in-inbox"
         return False, "kept-not-in-library"
     # (b) 大小先比对（便宜），再算 SHA（贵）；任一不符都不删。
+    # 硬规则（2026-11-30 王震定）：是否重复只看 SHA256 指纹，同名同大小
+    # ≠ 重复；大小比较只是 SHA 计算前的前置筛选，绝不是判定依据。
     if size is not None:
         try:
             if os.path.getsize(kept_path) != size:

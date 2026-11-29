@@ -5,16 +5,20 @@
 只做规划（plan），不移动、不落盘。移动由统一 CLI 的 apply 流程执行
 （走文档引擎的 apply_plan；本包不提供 apply_plan）。
 
-判定顺序（与原 curate.py main() 一致，未改逻辑、未改阈值）：
+判定顺序（0.3.0，2026-11-30 王震定：照片/视频不再按内容分类）：
   解码失败 → 待确认；SHA256 命中索引 → 疑似重复；
   dHash 近重复（汉明距离 ≤ phash_max_distance）→ 疑似重复；
-  模糊（blur < blur_min，仅照片）→ 模糊；
-  SigLIP + ChineseCLIP 分类，白底规则优先；
-  margin < 0.12 或 top1 < 0.35 → 待确认；否则接受。
+  其余一律按生成日期归位（EXIF DateTimeOriginal → 视频 creation_time →
+  文件 mtime → 当前日期时间；取不到不再进复核）。
+  模糊不再拦截（只要能解码就归位）；SigLIP/ChineseCLIP 内容分类、
+  decide()、margin/score 阈值、自学习 media 规则加分全部停用。
+  classifier 参数保留（向后兼容）但不再使用；旧的分类函数
+  _classify_video_frames / _apply_media_boost 与 build_classifier 仅
+  为 scripts/year_siglip*.py 等历史批处理保留，不再参与 plan。
 
 视频 v1：抽帧 = 首帧 + 每 10 秒一帧，上限 6 帧（见 curate.video_frames），
-每帧走同一套图片分类后取众数，票数相同取首帧结果；抽帧失败进 review
-（decode_failed）。
+仅用于解码验证（能抽到帧即完好）；抽帧失败进 review（decode_failed）。
+不再做多帧内容分类投票。
 
 import 顺序（cv2 先于 torch）：本模块本身绝不 import torch；唯一可能触发
 torch 加载的路径是 :class:`~media_core.curate.Classifier` 的实例化，
@@ -31,15 +35,17 @@ classifier，不在内部构造、不触发任何模型加载。
    "kind": "media", "size": int, "ext": str, "sha256": str,
    "tags": list[str], "review_kind": str|None, "file_id": int|None}
   * kind 恒为 "media"；action="review" 时 dst 保留作建议目标（0.2.5 §3.2，
-    不再清空），review_kind 取值 low_conf|dup|blur|ambiguous（shell 预留给
+    不再清空），review_kind 取值 low_conf|dup|blur|ambiguous|suspect_damage（shell 预留给
     iCloud 占位符，本层不产生）。
-  * confidence：接受的分类用 top1；待确认用 top1（封顶 0.45）；模糊用 0.3；
-    重复用 0.9（SHA256 精确）或 0.8（dHash 近重复）。
-    confidence_original 为压之前的原始值（供前端显示与重分类重评）。
-  * EXIF 年/月归档（0.2.5 §3.7）：有拍摄日期的新文件按 照片/视频/<年>/
-    <年-月>/ 归位，内容分类只写 tags；exif_placed=True 的项归位目标是
-    确定性结论，自动执行门槛按 0.0 计。
-  * tags 由 common.tags.gen_media_tags 生成（取其返回的标签名列表）。
+  * confidence：日期归位项为 1.0（确定性结论）；重复用 0.9（SHA256 精确）
+    或 0.8（dHash 近重复）；解码失败用 0.0。
+    confidence_original 与 confidence 相同（日期归位不压置信度）。
+  * 日期归档（0.3.0）：生成日期定位置放（媒体库/照片/<年>/ 或
+    媒体库/视频/<年>/）与新文件名（YYYY-MM-DD_HHMMSS[_序号].ext），
+    见 media_core.dateplace；date_placed=True 的项归位目标是确定性结论，
+    自动执行门槛按 0.0 计（common.routing.auto_threshold_for）。
+  * tags 一律为空（0.3.0：内容分类停用，不再生成 scene/biztype 标签；
+    已登记的旧标签保留在库内、可检索）。
 """
 from __future__ import annotations
 
@@ -55,13 +61,11 @@ from .curate import (  # noqa: E402
     MEDIA_EXTS,
     Classifier,
     decide,
-    decode_item_frames,
     dhash_int,
     ensure_cv2_first,
     ensure_readable,
     get_image_exts,
     hamming,
-    is_blur_check_applicable,
     media_exts,
     scan_inbox,
     sha256_of,
@@ -70,10 +74,13 @@ from .curate import (  # noqa: E402
     _image_features,
 )
 
+# 0.3.0：日期组织（见 media_core.dateplace）与部分损坏检测（见 media_core.damage）。
 try:
-    from common.tags import gen_media_tags as _gen_media_tags
-except Exception:  # common 层不可用时降级为本地同义实现
-    _gen_media_tags = None
+    from .dateplace import date_target as _date_target
+    from .damage import check_media
+except Exception:  # noqa: BLE001 - 平铺导入时退化为绝对导入
+    from media_core.dateplace import date_target as _date_target
+    from media_core.damage import check_media
 
 # 0.2.6 P0-C：holding 区顶层目录名（common.routing.DUP_HOLDING_TOP 的同值；
 # 用 try 兜底，common 层不可用时仍按字面值跳过 holding 区）。
@@ -81,21 +88,6 @@ try:
     from common.routing import DUP_HOLDING_TOP
 except Exception:  # noqa: BLE001
     DUP_HOLDING_TOP = "99-待确认"
-
-try:
-    from common.tags import exif_datetime as _exif_datetime
-except Exception:  # common 层不可用时 EXIF 归档关闭
-    _exif_datetime = None
-
-
-def _exif_year_month(path):
-    """EXIF 拍摄日期 -> (year, month)；读不到返回 None（0.2.5 §3.7）。"""
-    if _exif_datetime is None:
-        return None
-    try:
-        return _exif_datetime(path)
-    except Exception:
-        return None
 
 __all__ = [
     "plan_media_files",
@@ -105,7 +97,8 @@ __all__ = [
     "REVIEW_KINDS",
 ]
 
-REVIEW_KINDS = ("low_conf", "dup", "blur", "ambiguous", "shell")
+REVIEW_KINDS = ("low_conf", "dup", "blur", "ambiguous", "shell",
+                "suspect_damage")
 
 # 默认阈值（与只读源 config.json 一致；cfg 里缺失时兜底，不改判定口径）。
 # 0.2.6 P1：blur_min 由 50 下调到 20（抽检 30 张 blur<5 全是 UI 素材误判）。
@@ -128,7 +121,10 @@ def build_classifier(cfg):
 
     显式守住 cv2-before-torch 顺序（原因见 curate.ensure_cv2_first）。
     plan_media_files 本身不构造 classifier；调用方用本函数建好再传入。
-    """
+
+    0.3.0：plan 路径不再建分类器（内容分类停用），本函数仅为
+    scripts/year_siglip*.py 等历史批处理保留。"""
+
     ensure_cv2_first()
     return Classifier(cfg)
 
@@ -143,27 +139,6 @@ def _effective_cfg(cfg):
     eff.setdefault("photo_dirs", {})
     eff.setdefault("video_dirs", {})
     return eff
-
-
-def _media_tag_names(category, kind_cn):
-    """common.tags.gen_media_tags 生成的标签名列表（list[str]）。
-
-    只在接受的分类上取场景标签；review/skip 项传空 category，只剩媒介
-    类型标签（照片/视频）。common 层不可用时用同义本地逻辑兜底。
-    """
-    if _gen_media_tags is not None:
-        try:
-            return [t[0] for t in _gen_media_tags(category or "", kind=kind_cn)]
-        except Exception:
-            pass
-    names = []
-    if category:
-        leaf = category.replace("\\", "/").rstrip("/").split("/")[-1]
-        if leaf and leaf not in ("照片", "视频", "待确认", "模糊"):
-            names.append(leaf)
-    if kind_cn in ("照片", "视频"):
-        names.append(kind_cn)
-    return names
 
 
 def _base_item(src, name, kind_cn, size, ext, sha256=""):
@@ -190,14 +165,17 @@ def _base_item(src, name, kind_cn, size, ext, sha256=""):
         "auto_exempt": False,
         # 0.2.5 §3.7：EXIF 年/月定位置放（归位目标由拍摄日期决定）。
         "exif_placed": False,
+        # 0.3.0：按生成日期归位（媒体库/照片/<年>/ 或 媒体库/视频/<年>/），
+        # 归位目标是确定性结论，自动执行门槛按 0.0 计。
+        "date_placed": False,
     }
 
 
 def _review_item(base, category, confidence, reason, evidence, review_kind, kind_cn,
-                 suggested_dst="", confidence_original=None, tag_category=None):
+                 suggested_dst="", confidence_original=None):
     """0.2.5 §3.2：review 项保留 dst 作建议目标（不再清空）；保留原始置信度
-    （confidence_original；未给时等于 confidence）。tag_category 给定时，
-    内容猜测类目也写进 tags（内容分类只写标签）。"""
+    （confidence_original；未给时等于 confidence）。
+    0.3.0：tags 一律为空（内容分类停用，不再生成 scene/biztype 标签）。"""
     base.update({
         "dst": suggested_dst or "",
         "category": category,
@@ -208,8 +186,7 @@ def _review_item(base, category, confidence, reason, evidence, review_kind, kind
         "reason": reason,
         "evidence": evidence,
         "action": "review",
-        "tags": _media_tag_names(tag_category if tag_category is not None else "",
-                                 kind_cn),
+        "tags": [],
         "review_kind": review_kind,
     })
     return base
@@ -220,7 +197,7 @@ def _apply_media_boost(sc, learn_ctx, name):
 
     只加在 SigLIP/ChineseCLIP 分数上（decide 本体不动）；加分后重算
     sig_top/sig_2。返回 (sc, fired_rule_ids)。
-    """
+    0.3.0：已停用（内容分类停用），仅为 _classify_video_frames 保留。"""
     if learn_ctx is None or not sc:
         return sc, []
     boosts = learn_ctx.media_boosts(name)
@@ -249,11 +226,8 @@ def _classify_video_frames(classifier, frames, row, cfg, learn_ctx=None, name=""
                            fired_out=None):
     """视频多帧分类：每帧走同一套图片分类（scores + decide），取众数投票。
 
-    每帧先算自身 blur/white/colors/ar 再调 decide（与照片同一套判定）。
-    只统计 why == 'accepted' 的帧；票数最多者胜，票数相同取首帧结果；
-    无一帧 accepted 时返回首帧的判定（一般为 low_confidence）。
-    返回 (cat, cat2, s1, s2, why)，口径与 decide() 一致。
-    fired_out 传入列表时，把起作用的自学习规则 id（去重）追加进去。
+    0.3.0：已停用（内容分类停用，plan 不再调用），仅为
+    scripts/year_siglip*.py 等历史批处理保留导入兼容。
     """
     results = []
     for img in frames:
@@ -293,8 +267,8 @@ def plan_media_files(paths, cfg, *, classifier=None, index=None, library_root=No
     """规划一批媒体文件：返回 (items, stats)。
 
     paths：待处理文件绝对路径列表；cfg：config.json 同结构 dict；
-    classifier：已实例化的 Classifier 或 None（None 时只做去重/解码/
-    模糊检测，不做内容分类，分类字段留空进 review）；
+    classifier：0.3.0 起不再使用（内容分类停用；参数保留只为向后兼容，
+    传入任何值都会被忽略，不触发模型加载）；
     index：已加载的 Index 或 None；library_root：媒体库根目录，
     缺省取 cfg['library_root']。
 
@@ -303,27 +277,19 @@ def plan_media_files(paths, cfg, *, classifier=None, index=None, library_root=No
 
     本轮内去重：除索引比对外，同一批里先出现的相同 SHA256 / 相近 dHash
     也会让后一份进 review(dup)——与库内去重同一口径，证据为先出现的文件。
+    同批同秒重名：date_target 用 seen 集合加顺序号（_1、_2…）。
     """
     eff = _effective_cfg(cfg)
     th = eff["thresholds"]
     lib_root = library_root or eff.get("library_root") or ""
 
-    # v0.2.2 自学习：learn_conn 传入时建 LearnContext（只读规则快照）；
-    # 不传时行为与原来一致。decide() 本体不动。
-    learn_ctx = None
-    if learn_conn is not None:
-        try:
-            from common import learn as _learn
-            learn_ctx = _learn.LearnContext(learn_conn)
-        except Exception:
-            learn_ctx = None
-
     items = []
     stats = {"scanned": 0, "skipped": 0, "media": 0, "dup": 0, "blurry": 0,
-             "low_conf": 0, "decode_failed": 0, "no_classifier": 0,
-             "review": 0, "accepted": 0}
+             "low_conf": 0, "decode_failed": 0, "suspect_damage": 0,
+             "no_classifier": 0, "review": 0, "accepted": 0, "date_placed": 0}
     seen_sha = {}    # sha256 -> 先出现的文件路径（本轮内去重）
     seen_dhash = []  # [(dhash, path)]（本轮内近重复）
+    seen_targets = set()  # 本批已占用的日期目标路径（防同秒重名）
 
     for path in paths:
         stats["scanned"] += 1
@@ -374,6 +340,8 @@ def plan_media_files(paths, cfg, *, classifier=None, index=None, library_root=No
             pass
 
         # 1) SHA256 精确去重（先查库内索引，再查本轮已见）。
+        #    硬规则（2026-11-30 王震定）：是否重复只看 SHA256 指纹，
+        #    同名同大小 ≠ 重复；文件名与大小只能做前置筛选，不能做判定依据。
         sha = sha256_of(path)
         if sha.startswith("ERR"):
             sha = ""
@@ -393,6 +361,9 @@ def plan_media_files(paths, cfg, *, classifier=None, index=None, library_root=No
             seen_sha[sha] = path
 
         # 2) dHash 近重复（仅照片；thresholds.near_dup_enabled 开关与原一致）。
+        #    注意（2026-11-30 王震硬规则）：dHash 只是“疑似重复”的复核提示，
+        #    不是重复判定——dHash 行一律进复核、永不自动删除；唯一能定重复
+        #    的是 SHA256（上一步）。文件名与大小同样不做判定依据。
         dh = None
         if kind_cn == "照片" and th.get("near_dup_enabled"):
             try:
@@ -425,11 +396,16 @@ def plan_media_files(paths, cfg, *, classifier=None, index=None, library_root=No
                 continue
             seen_dhash.append((dh, path))
 
-        # 3) 解码（视频：多帧采样；失败 → review/decode_failed）。
-        frames, blur, white, colors, ar, note = decode_item_frames(row)
-        if note or not frames:
+        # 3) 损坏检查（0.3.0 部分损坏检测，media_core.damage；解码只做一次）。
+        #    damaged（严格解码失败）→ review/ambiguous decode_failed 桶
+        #    （与旧口径一致）；suspect（Corrupt 警告 / 启发式灰带 / 视频
+        #    中途失败）→ review/suspect_damage；unreadable（认不出格式 /
+        #    黑名单编码 / 超小图）→ review/ambiguous decode_failed 桶。
+        #    三档一律只进复核，计划期不自动删。
+        verdict, dmg_detail = check_media(path, kind_cn)
+        if verdict in ("damaged", "unreadable"):
             item = _review_item(_base_item(path, name, kind_cn, size, ext, sha),
-                                "待确认", 0.0, "decode_failed:%s" % (note or "noframe"),
+                                "待确认", 0.0, "decode_failed:%s" % dmg_detail,
                                 "", "ambiguous", kind_cn,
                                 suggested_dst=os.path.join(
                                     lib_root, target_dir(eff, kind_cn, "待确认"), name))
@@ -437,127 +413,41 @@ def plan_media_files(paths, cfg, *, classifier=None, index=None, library_root=No
             stats["decode_failed"] += 1
             stats["review"] += 1
             continue
-
-        # 4) 模糊（仅照片；与 decide() 的 blur 门一致，但先于模型推理判定，
-        #    结果相同、省一次推理；classifier=None 时同样生效）。
-        # 0.2.6 P1：截图类扩展名与小图（长边<100px）跳过模糊判定；
-        # 照片阈值 blur_min 由 50 下调到 20。
-        long_edge = max(frames[0].size) if frames else None
-        if kind_cn == "照片" and is_blur_check_applicable(ext, long_edge) \
-                and blur < th["blur_min"]:
+        if verdict == "suspect":
             item = _review_item(_base_item(path, name, kind_cn, size, ext, sha),
-                                "模糊", 0.3, "blurry:%.1f" % blur,
-                                "", "blur", kind_cn,
-                                suggested_dst=os.path.join(
-                                    lib_root, target_dir(eff, kind_cn, "模糊"), name))
-            items.append(item)
-            stats["blurry"] += 1
-            stats["review"] += 1
-            continue
-
-        # 5) 内容分类（classifier=None 时分类字段留空进 review）。
-        if classifier is None:
-            item = _review_item(_base_item(path, name, kind_cn, size, ext, sha),
-                                "", 0.0, "no_classifier", "", "ambiguous", kind_cn,
+                                "待确认", 0.0, "suspect_damage:%s" % dmg_detail,
+                                "", "suspect_damage", kind_cn,
                                 suggested_dst=os.path.join(
                                     lib_root, target_dir(eff, kind_cn, "待确认"), name))
             items.append(item)
-            stats["no_classifier"] += 1
+            stats["suspect_damage"] += 1
             stats["review"] += 1
             continue
 
-        fired_ids = []
-        if kind_cn == "视频":
-            cat, cat2, s1, s2, why = _classify_video_frames(
-                classifier, frames, row, eff, learn_ctx=learn_ctx, name=name,
-                fired_out=fired_ids)
-        else:
-            sc = classifier.scores(frames[0], "照片")
-            # v0.2.2 自学习：打分后给匹配类目加分（decide 本体不动）。
-            sc, _fired = _apply_media_boost(sc, learn_ctx, name)
-            fired_ids = list(_fired or [])
-            cat, cat2, s1, s2, why = decide(row, sc, blur, white, colors, ar, "", eff,
-                                            long_edge=long_edge)
-        if why == "accepted":
-            # decide 接受分支：cat=top1、cat2=top2。
-            evidence = "%s %.2f / %s %.2f" % (cat, s1, cat2, s2)
-        else:
-            # 低置信分支：decide 把 top1 类名放在 cat2 位置（cat='待确认'），
-            # top2 类名未返回，evidence 只写 top1。
-            evidence = "%s %.2f" % (cat2, s1) if cat2 != "待确认" else ""
-        if fired_ids:
-            evidence += " learn:rule#" + ",".join(map(str, fired_ids))
-
-        if why == "accepted":
-            # 0.2.5 §3.7：有 EXIF 拍摄日期时按年/月归档（照片/视频/<年>/<年-月>/），
-            # 内容分类只写标签（tags），不影响归位；无 EXIF 时沿用类目目录。
-            exif_ym = _exif_year_month(path)
-            if exif_ym is not None:
-                year, month = exif_ym
-                rel = "%s/%d/%d-%02d" % (kind_cn, year, year, month)
-                reason = "exif:%d-%02d;siglip:%.2f" % (year, month, s1)
-                exif_placed = True
-            else:
-                rel = target_dir(eff, kind_cn, cat)
-                reason = "siglip:%.2f" % s1
-                exif_placed = False
-            item = _base_item(path, name, kind_cn, size, ext, sha)
-            item.update({
-                "dst": os.path.join(lib_root, rel, name),
-                "category": cat,
-                "confidence": float(s1),
-                "confidence_original": float(s1),
-                "reason": reason,
-                "evidence": evidence,
-                "action": "move",
-                "tags": _media_tag_names(cat, kind_cn),
-                "review_kind": None,
-                "exif_placed": exif_placed,
-            })
-            items.append(item)
-            stats["accepted"] += 1
-            continue
-
-        # 低置信 → review（decide 已返回 cat='待确认'），但有 EXIF 拍摄日期时
-        # 仍可按年/月定位置放（0.2.5 §3.7）：归位目标由日期决定，不依赖内容
-        # 判断；内容猜测（top1）只写标签与 category 元数据。
-        exif_ym = _exif_year_month(path)
-        if exif_ym is not None and cat2 and cat2 != "待确认":
-            year, month = exif_ym
-            rel = "%s/%d/%d-%02d" % (kind_cn, year, year, month)
-            item = _base_item(path, name, kind_cn, size, ext, sha)
-            item.update({
-                "dst": os.path.join(lib_root, rel, name),
-                "category": cat2,
-                "confidence": float(s1),
-                "confidence_original": float(s1),
-                "reason": "exif:%d-%02d;low:%.2f" % (year, month, s1),
-                "evidence": evidence,
-                "action": "move",
-                "tags": _media_tag_names(cat2, kind_cn),
-                "review_kind": None,
-                "exif_placed": True,
-            })
-            items.append(item)
-            stats["accepted"] += 1
-            continue
-        margin = s1 - s2
-        if margin < th["margin_min"]:
-            reason = "low:margin:%.2f" % margin
-        else:
-            reason = "low:score:%.2f" % s1
-        suggested = ""
-        if cat2 and cat2 != "待确认":
-            suggested = os.path.join(lib_root, target_dir(eff, kind_cn, cat2), name)
-        item = _review_item(_base_item(path, name, kind_cn, size, ext, sha),
-                            "待确认", min(float(s1), 0.45), reason, evidence,
-                            "low_conf", kind_cn,
-                            suggested_dst=suggested,
-                            confidence_original=float(s1),
-                            tag_category=cat2 if cat2 != "待确认" else None)
+        # 4) 按生成日期归位（0.3.0：照片/视频不再按内容分类；模糊不再拦截，
+        #    只要能解码就归位；分类器不再使用）。
+        #    日期链：EXIF DateTimeOriginal → 视频 creation_time → mtime →
+        #    当前日期时间（取不到不再进复核，2026-11-30 王震补定）。
+        #    目标：媒体库/照片/<年>/ 或 媒体库/视频/<年>/，新名
+        #    YYYY-MM-DD_HHMMSS[_序号].ext；同名冲突加顺序号。
+        tgt = _date_target(path, lib_root, seen=seen_targets)
+        item = _base_item(path, name, kind_cn, size, ext, sha)
+        item.update({
+            "dst": tgt["dst"],
+            "new_name": tgt["new_name"],
+            "category": kind_cn,
+            "confidence": 1.0,
+            "confidence_original": 1.0,
+            "reason": tgt["reason"],
+            "evidence": "date:%s" % tgt["source"],
+            "action": "move",
+            "tags": [],
+            "review_kind": None,
+            "date_placed": True,
+        })
         items.append(item)
-        stats["low_conf"] += 1
-        stats["review"] += 1
+        stats["accepted"] += 1
+        stats["date_placed"] += 1
 
     return items, stats
 

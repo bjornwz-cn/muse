@@ -67,13 +67,12 @@ def _file_text(conn, file_id):
 
 # ---------------------------------------------------------------- tag_tuples 口径
 
-def test_tag_tuples_media_all_scene():
+def test_tag_tuples_media_no_tags():
+    """0.3.0：media 项不再产 scene 标签（照片/视频不再按内容分类）。"""
     out = REG.tag_tuples({"kind": "media", "tags": ["儿童成长", "照片"]})
-    assert out == [("儿童成长", "scene", 0.7, "auto"),
-                   ("照片", "scene", 0.7, "auto")], out
-    # 待确认/模糊不是场景标签。
+    assert out == [], out
     out = REG.tag_tuples({"kind": "media", "tags": ["待确认", "模糊", "照片"]})
-    assert out == [("照片", "scene", 0.7, "auto")], out
+    assert out == [], out
     print("tag_tuples media: PASS")
 
 
@@ -91,8 +90,7 @@ def test_tag_tuples_kind_inferred_from_ext():
     out = REG.tag_tuples({"tags": ["合同", "2024"]}, dst_path="/x/a.pdf")
     assert out == [("合同", "biztype", 0.9, "auto")], out
     out = REG.tag_tuples({"tags": ["儿童成长", "照片"]}, dst_path="/x/a.jpg")
-    assert out == [("儿童成长", "scene", 0.7, "auto"),
-                   ("照片", "scene", 0.7, "auto")], out
+    assert out == [], out  # 0.3.0：media 项不再产标签
     print("tag_tuples kind inferred: PASS")
 
 
@@ -111,9 +109,9 @@ def test_register_media_file(tmp_path):
     row = DB.get_file_by_path(conn, jpg)
     assert row is not None and row["kind"] == "media", row
     assert row["sha256"] == _sha(jpg)
+    # 0.3.0：media 项不再登记 scene 标签（files 行仍登记）。
     tags = _file_tags(conn, fid)
-    assert [t["name"] for t in tags] == ["儿童成长", "照片"], tags
-    assert all(t["kind"] == "scene" and t["source"] == "auto" for t in tags)
+    assert tags == [], tags
     # 媒体不写正文。
     assert _file_text(conn, fid) is None
     conn.close()
@@ -192,7 +190,7 @@ def test_register_removes_old_row_on_remove(tmp_path):
     row = DB.get_file_by_path(conn, p2)
     assert row is not None and row["id"] == fid1
     assert DB.get_file_by_path(conn, p1) is None
-    assert len(_file_tags(conn, fid1)) == 2
+    assert len(_file_tags(conn, fid1)) == 0  # 0.3.0：media 项不再登记标签
     conn.close()
     print("register re-move reuses row: PASS")
 
@@ -252,7 +250,7 @@ def test_cmd_apply_registers(tmp_path):
     assert row_txt is not None and row_txt["kind"] == "document", row_txt
     assert row_jpg is not None and row_jpg["kind"] == "media", row_jpg
     assert [t["name"] for t in _file_tags(conn, row_txt["id"])] == ["合同"]
-    assert [t["name"] for t in _file_tags(conn, row_jpg["id"])] == ["儿童成长", "照片"]
+    assert _file_tags(conn, row_jpg["id"]) == []  # 0.3.0：media 项不再登记标签
     ft = _file_text(conn, row_txt["id"])
     assert ft is not None and "合同正文内容" in ft["text"], ft
     assert _file_text(conn, row_jpg["id"]) is None
@@ -298,17 +296,18 @@ def client(tmp_path, monkeypatch):
 
 
 def test_review_approve_registers_and_browse_finds(client):
-    """复核批准移动后：files + file_tags 落库，/api/browse?tag= 能搜到。
-    （本轮核心验收：标签真实落库，不是只看版本号。）"""
-    src = str(client._tmp / "收件箱" / "kid.jpg")
-    with open(src, "wb") as f:
-        f.write(b"\xff\xd8\xff\xe0" + b"\x33" * 50)
-    dst = str(client._tmp / "媒体库" / "照片" / "儿童成长" / "kid.jpg")
+    """Web 复核批准（bulk）同样登记；browse 按标签能搜到。
+    0.3.0：media 项不再产标签，本测试改走文档（biztype 标签）覆盖
+    browse-by-tag；媒体批准的登记见 test_auto_apply_registers。"""
+    src = str(client._tmp / "收件箱" / "合同.txt")
+    with open(src, "w", encoding="utf-8") as f:
+        f.write("合同正文内容")
+    dst = str(client._tmp / "工作文件" / "03-合同与协议" / "合同.txt")
     conn = DB.connect(client._db)
     rid = DB.add_review(conn, plan_id=client._plan, kind="low_conf", payload={
-        "src": src, "category": "儿童成长", "confidence": 0.70,
-        "confidence_original": 0.70, "reason": "siglip:0.70", "evidence": "",
-        "suggested_dst": dst, "tags": ["儿童成长", "照片"]})
+        "src": src, "category": "03-合同与协议", "confidence": 0.70,
+        "confidence_original": 0.70, "reason": "llm:0.70", "evidence": "",
+        "suggested_dst": dst, "tags": ["合同", "2024"]})
     conn.close()
     r = client.post("/api/review/bulk", json={"ids": [rid], "decision": "approved"})
     assert r.status_code == 200, r.text
@@ -317,11 +316,11 @@ def test_review_approve_registers_and_browse_finds(client):
     assert os.path.exists(dst) and not os.path.exists(src)
     conn = DB.connect(client._db)
     row = DB.get_file_by_path(conn, dst)
-    assert row is not None and row["kind"] == "media", row
-    assert [t["name"] for t in _file_tags(conn, row["id"])] == ["儿童成长", "照片"]
+    assert row is not None and row["kind"] == "document", row
+    assert [t["name"] for t in _file_tags(conn, row["id"])] == ["合同"]
     conn.close()
     # browse 按标签能搜到（验收口径与母本提案 §9 一致）。
-    r = client.get("/api/browse", params={"tag": "儿童成长"})
+    r = client.get("/api/browse", params={"tag": "合同"})
     assert r.status_code == 200, r.text
     d = r.json()
     assert d["source"] == "db", d
@@ -329,7 +328,7 @@ def test_review_approve_registers_and_browse_finds(client):
     # 文件详情页带标签。
     r = client.get("/api/browse/file", params={"path": dst})
     assert r.status_code == 200, r.text
-    assert "儿童成长" in r.json()["tags"], r.json()
+    assert "合同" in r.json()["tags"], r.json()
     print("review approve registers + browse tag: PASS")
 
 
@@ -355,7 +354,8 @@ def test_auto_apply_registers(client):
     conn = DB.connect(client._db)
     row = DB.get_file_by_path(conn, dst)
     assert row is not None and row["kind"] == "media", row
-    assert [t["name"] for t in _file_tags(conn, row["id"])] == ["儿童成长", "照片"]
+    # 0.3.0：media 项登记 files 行，不再登记 scene 标签。
+    assert _file_tags(conn, row["id"]) == []
     conn.close()
     print("auto_apply registers: PASS")
 

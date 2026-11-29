@@ -53,6 +53,7 @@ REVIEW_NOTES = {
     "unreadable": "文件读不了（空或损坏），请确认如何处理",
     "unsupported": "格式不支持，请确认如何处理",
     "no_text": "没有可读正文，请确认如何处理",
+    "suspect_damage": "疑似部分损坏（能打开但可能缺了一块），请看一眼再决定删不删",
 }
 DEFAULT_REVIEW_NOTE = "请看一眼再决定"
 

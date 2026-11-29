@@ -80,6 +80,37 @@ def init_db(path: str | None = None) -> str:
                 COMMIT;
                 PRAGMA foreign_keys=ON;
             """)
+        # 2026-11-30 0.3.0：review_queue.kind 新增 suspect_damage（疑似部分
+        # 损坏）。与上段同一 12 步重建流程；新库 schema.sql 已含新值时跳过。
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='table' AND name='review_queue'").fetchone()
+        if row and "'suspect_damage'" not in (row[0] or ""):
+            conn.executescript("""
+                PRAGMA foreign_keys=OFF;
+                BEGIN TRANSACTION;
+                CREATE TABLE review_queue_new (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id    INTEGER REFERENCES files (id),
+                    plan_id    INTEGER REFERENCES plans (id),
+                    kind       TEXT NOT NULL CHECK (kind IN ('low_conf', 'dup', 'blur', 'ambiguous', 'shell', 'sensitive', 'unreadable', 'unsupported', 'no_text', 'suspect_damage')),
+                    payload    TEXT,
+                    status     TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')) DEFAULT 'pending',
+                    decided_by TEXT,
+                    decided_at TEXT,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now'))
+                );
+                INSERT INTO review_queue_new
+                    SELECT id, file_id, plan_id, kind, payload, status,
+                           decided_by, decided_at, created_at
+                    FROM review_queue;
+                DROP TABLE review_queue;
+                ALTER TABLE review_queue_new RENAME TO review_queue;
+                CREATE INDEX IF NOT EXISTS idx_review_status
+                    ON review_queue (status);
+                COMMIT;
+                PRAGMA foreign_keys=ON;
+            """)
         conn.commit()
     finally:
         conn.close()

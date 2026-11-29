@@ -250,7 +250,7 @@ class _StubClassifier:
 
 
 def test_media_review_item_keeps_suggested_dst():
-    """classifier=None 时 no_classifier 复核项保留建议目标（不再清空）。"""
+    """0.3.0：no_classifier 复核项已取消——无分类器时媒体直接按日期归位。"""
     pytest.importorskip("PIL")
     pytest.importorskip("cv2")
     from media_core.engine import plan_media_files
@@ -264,16 +264,14 @@ def test_media_review_item_keeps_suggested_dst():
                                         index=None)
         assert len(items) == 1
         it = items[0]
-        assert it["action"] == "review" and it["review_kind"] == "ambiguous"
-        # 0.2.5 §3.2：复核项保留建议目标 dst（不再清空）。
+        assert it["action"] == "move" and it["date_placed"] is True, it
+        assert it["reason"].startswith("date:"), it["reason"]
         assert it["dst"] != "", it
-        assert it["dst"].endswith(os.path.join("_Review", "待确认", "n.png")), it["dst"]
-        assert it["confidence_original"] == it["confidence"] == 0.0
     print("media review keeps suggested_dst: PASS")
 
 
 def test_media_exif_accepted_placement():
-    """接受分支 + EXIF：按年/月归档，内容分类只进 tags。"""
+    """0.3.0：EXIF 照片按年归档 + 日期重命名，分类器传入也被忽略。"""
     pytest.importorskip("PIL")
     pytest.importorskip("cv2")
     from media_core.engine import plan_media_files
@@ -287,17 +285,19 @@ def test_media_exif_accepted_placement():
         assert len(items) == 1, items
         it = items[0]
         assert it["action"] == "move", it
-        assert it["exif_placed"] is True
-        assert it["reason"].startswith("exif:2024-03"), it["reason"]
-        assert it["dst"].endswith(os.path.join("照片", "2024", "2024-03", "kid.jpg")), it["dst"]
-        assert it["category"] == "儿童成长"
-        assert "儿童成长" in it["tags"] and "照片" in it["tags"]
-        assert it["confidence_original"] == it["confidence"] == 0.80
+        assert it["date_placed"] is True
+        assert it["reason"] == "date:exif:2024-03-15 10:20:30", it["reason"]
+        assert it["dst"].endswith(os.path.join(
+            "照片", "2024", "2024-03-15_102030.jpg")), it["dst"]
+        assert it["new_name"] == "2024-03-15_102030.jpg"
+        assert it["category"] == "照片"
+        assert it["tags"] == []
+        assert it["confidence_original"] == it["confidence"] == 1.0
     print("media exif accepted placement: PASS")
 
 
 def test_media_exif_low_conf_placement():
-    """低置信 + EXIF：仍按年/月定位置放（归位不依赖内容判断）。"""
+    """0.3.0：低置信概念已取消——EXIF 照片一律按日期归位。"""
     pytest.importorskip("PIL")
     pytest.importorskip("cv2")
     from media_core.engine import plan_media_files
@@ -311,13 +311,14 @@ def test_media_exif_low_conf_placement():
         assert len(items) == 1, items
         it = items[0]
         assert it["action"] == "move", it
-        assert it["exif_placed"] is True
-        assert it["dst"].endswith(os.path.join("照片", "2023", "2023-11", "kid2.jpg")), it["dst"]
+        assert it["date_placed"] is True
+        assert it["dst"].endswith(os.path.join(
+            "照片", "2023", "2023-11-02_080000.jpg")), it["dst"]
     print("media exif low_conf placement: PASS")
 
 
 def test_media_low_conf_no_exif_review_keeps_dst():
-    """低置信 + 无 EXIF：进复核，但保留类目建议目标与原始置信度。"""
+    """0.3.0：无 EXIF 的照片不再进复核——用 mtime/当前时间按日期归位。"""
     pytest.importorskip("PIL")
     pytest.importorskip("cv2")
     from media_core.engine import plan_media_files
@@ -333,12 +334,9 @@ def test_media_low_conf_no_exif_review_keeps_dst():
             index=None)
         assert len(items) == 1, items
         it = items[0]
-        assert it["action"] == "review" and it["review_kind"] == "low_conf", it
-        assert it["dst"].endswith(os.path.join(
-            "照片", "生活记录", "日常生活", "n2.png")), it["dst"]
-        assert it["confidence"] == 0.40 or it["confidence"] == pytest.approx(0.40)
-        assert it["confidence_original"] == pytest.approx(0.40)
-        assert "日常生活" in it["tags"]
+        assert it["action"] == "move" and it["date_placed"] is True, it
+        assert it["reason"].startswith("date:"), it["reason"]
+        assert it["tags"] == []
     print("media low_conf review keeps dst: PASS")
 
 

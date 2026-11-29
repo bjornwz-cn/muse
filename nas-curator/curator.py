@@ -309,8 +309,11 @@ def _route_family_items(items, cfg):
 
 def _build_media_classifier(args):
     """P2(P1.1)：给媒体分支建 Classifier；模型不可用时返回 (None, mcfg) 并告警，
-    plan 仍可跑（只做去重/解码/模糊检测，分类进 review），不阻塞流程。"""
-    from media_core import engine as ME
+    plan 仍可跑（只做去重/解码/模糊检测，分类进 review），不阻塞流程。
+
+    0.3.0：照片/视频不再按内容分类，plan 不再需要分类器——直接返回
+    (None, mcfg)，不加载 SigLIP/ChineseCLIP 模型（省内存、省启动时间）。
+    media_core.engine.build_classifier 仅为历史批处理保留。"""
     mcfg = {}
     try:
         if getattr(args, "media_config", ""):
@@ -319,11 +322,7 @@ def _build_media_classifier(args):
             mcfg = _load_rules(DEFAULT_MEDIA_CFG)
     except (OSError, ValueError):
         mcfg = {}
-    try:
-        return ME.build_classifier(mcfg), mcfg
-    except Exception as e:  # noqa: BLE001 - 模型缺失/损坏时降级，不阻塞 plan
-        print(f"! 媒体模型不可用（{e}），本次只做去重与解码检测，分类进复核")
-        return None, mcfg
+    return None, mcfg
 
 
 def _load_rules(path):

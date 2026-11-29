@@ -263,6 +263,16 @@ def _is_exif_placed(item):
     return (it.get("reason") or "").startswith("exif:")
 
 
+def _is_date_placed(item):
+    """按生成日期归位（0.3.0）：归位目标由生成日期决定，是确定性结论
+    而非模型猜测；媒体不再做内容分类。date_placed 标志或 reason 前缀
+    'date:' 任一命中即算。"""
+    it = item or {}
+    if it.get("date_placed"):
+        return True
+    return (it.get("reason") or "").startswith("date:")
+
+
 def _threshold_float(thresholds, key, default):
     try:
         return float((thresholds or {}).get(key, default))
@@ -272,11 +282,13 @@ def _threshold_float(thresholds, key, default):
 
 def auto_threshold_for(item, thresholds=None):
     """按项取自动执行门槛（0.2.5 §3.1；守卫与自动执行门控共用）。
-    EXIF 定位置放 -> 0.0（确定性归位，恒可自动）；LLM 文档 -> auto_doc_llm
-    （默认 0.75）；媒体 -> auto_media（默认 0.65）；其余（规则分文档）->
+    EXIF 定位置放 -> 0.0（确定性归位，恒可自动）；0.3.0：按生成日期归位
+    的媒体项同样 -> 0.0（确定性归位，恒可自动；媒体不再走 0.65 + margin
+    内容阈值）；LLM 文档 -> auto_doc_llm（默认 0.75）；媒体 -> auto_media
+    （默认 0.65，仅旧内容分类行仍走此口）；其余（规则分文档）->
     auto（默认 0.85，保持兜底不变）。"""
     it = item or {}
-    if _is_exif_placed(it):
+    if _is_exif_placed(it) or _is_date_placed(it):
         return 0.0
     reason = it.get("reason") or ""
     if reason.startswith("llm:"):
@@ -351,12 +363,13 @@ def is_auto_apply_eligible(item, threshold=None, thresholds=None):
     只有同时满足三条的项才能自动执行：
       1. action 为 move/rename；
       2. confidence >= 按项取的阈值（LLM 文档 0.75、媒体 0.65、规则分
-         文档 0.85 兜底；EXIF 定位置放恒可自动）；
+         文档 0.85 兜底；EXIF/按日期定位置放恒可自动，0.3.0 起媒体
+         一律走日期归位、不再走 0.65 + margin 内容阈值）；
       3. kind 不是 "unit"（整目录），ext 不是 "(目录)"。
     整目录 unit 项永不自动执行（不论置信度），一律进复核；
     低于阈值的项永不自动执行，对所有 kind 一视同仁。
     媒体另加 margin 约束：evidence 里 top1-top2 < auto_media_margin
-    （默认 0.15）时不自动（EXIF 定位置放除外：归位不依赖内容判断）。
+    （默认 0.15）时不自动（EXIF/按日期定位置放除外：归位不依赖内容判断）。
     auto_exempt 例外已废除：该字段不再赋予任何自动执行资格，任何分支
     不得再以它绕过阈值（计划 #160：0.4 置信度的 unit 项凭 auto_exempt
     绕过阈值与路径先验，整树搬走 21,933 个文件）。
@@ -377,7 +390,8 @@ def is_auto_apply_eligible(item, threshold=None, thresholds=None):
         thr = 0.85
     if not _conf_of(it) >= thr:
         return False
-    if it.get("kind") == "media" and not _is_exif_placed(it):
+    if it.get("kind") == "media" and not _is_exif_placed(it) \
+            and not _is_date_placed(it):
         m = _media_margin(it)
         if m is not None and m < _threshold_float(thresholds, "auto_media_margin", 0.15):
             return False

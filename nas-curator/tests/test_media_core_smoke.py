@@ -57,9 +57,10 @@ def _is_skip_exc(e):
 PLAN_KEYS = {"src", "dst", "new_name", "category", "confidence", "reason",
              "evidence", "action", "kind", "size", "ext", "sha256", "tags",
              "review_kind", "file_id", "score", "auto_exempt",
-             "confidence_original", "exif_placed"}
+             "confidence_original", "exif_placed", "date_placed"}
 # 0.2.5 补：engine._base_item 新增 "confidence_original"（压之前的原始置信度）
 # 与 "exif_placed"（EXIF 年/月定位置放）。
+# 0.3.0 补：engine._base_item 新增 "date_placed"（按生成日期归位）。
 # 0.1.8 补：engine._base_item 自 0.1.1 起就出 "score" 与 "auto_exempt"
 # （plan_items 表亦有此二列），旧 PLAN_KEYS 漏了它们，PIL 齐全的环境
 # 下 test_plan_media_files_no_classifier 的精确键集断言必失败；
@@ -235,20 +236,29 @@ def test_plan_media_files_no_classifier():
         assert dup["confidence"] in (0.9, 0.8)
         assert dup["dst"] == "" and dup["evidence"] == paths["noise"]
         # 首份：本机缺 cv2 → decode_failed review（category 为待确认）；
-        # 有 cv2 时解码成功、无 classifier → no_classifier review（分类字段留空）。
+        # 有 cv2 时解码成功 → 0.3.0 起直接按日期归位（不再有 no_classifier）。
         first = by_src[paths["noise"]]
-        assert first["action"] == "review" and first["review_kind"] == "ambiguous", first
         if importlib.util.find_spec("cv2") is None:
+            assert first["action"] == "review" and first["review_kind"] == "ambiguous", first
             assert first["category"] == "待确认"
             assert first["reason"].startswith("decode_failed:"), first["reason"]
         else:
-            assert first["category"] == "", "classifier=None 时分类字段留空"
-            assert first["reason"] == "no_classifier"
-        # 纯色图：缺 cv2 → decode_failed；有 cv2 → blur=0 → 模糊 review。
+            assert first["action"] == "move" and first["date_placed"] is True, first
+            assert first["reason"].startswith("date:"), first["reason"]
+            assert first["confidence"] == 1.0
+        # 纯色图：缺 cv2 → decode_failed；有 cv2 → 0.3.0 起模糊不再拦截，照样归位。
         red = by_src[paths["red"]]
-        assert red["action"] == "review" and red["review_kind"] in ("ambiguous", "blur"), red
+        if importlib.util.find_spec("cv2") is None:
+            assert red["action"] == "review" and red["review_kind"] == "ambiguous", red
+        else:
+            assert red["action"] == "move" and red["date_placed"] is True, red
         assert stats["scanned"] == 5 and stats["skipped"] == 2
-        assert stats["dup"] >= 1 and stats["review"] >= 3
+        assert stats["dup"] >= 1
+        if importlib.util.find_spec("cv2") is None:
+            assert stats["review"] >= 3
+        else:
+            assert stats["review"] == 1  # 只有 dup 一项进复核
+            assert stats["date_placed"] == 2
 
 
 def test_plan_inbox():
@@ -264,10 +274,10 @@ def test_plan_inbox():
             f.write(b"%PDF-1.4 fake")
         cfg = _cfg(tmp)
         items, stats = plan_inbox(cfg, classifier=None, index=None)
-        # 扫描只认媒体：pdf 不进 plan；png 进 review（无 classifier）。
+        # 扫描只认媒体：pdf 不进 plan；png 直接按日期归位（0.3.0，不再进复核）。
         assert len(items) == 1, items
         assert items[0]["src"].endswith("noise.png")
-        assert items[0]["action"] == "review"
+        assert items[0]["action"] == "move" and items[0]["date_placed"] is True
         assert stats["waiting"] == 0
         assert stats["scan_skipped"].get("非媒体文件") == 1
 

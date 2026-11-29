@@ -33,9 +33,12 @@ def match_business_types(name):
     return hits
 
 
-def _mp4_creation_ym(path):
-    """mp4/mov mvhd creation_time（自 1904-01-01 的秒数，UTC）-> (year, month)。
-    moov 可能在文件头或尾，各扫 1MB；找不到或无效返回 None。"""
+def _mp4_creation_dt(path):
+    """mp4/mov mvhd creation_time（自 1904-01-01 的秒数，UTC）-> datetime。
+
+    moov 可能在文件头或尾，各扫 1MB；找不到或无效返回 None。
+    0.3.0：由 _mp4_creation_ym 升级为全量时间（原函数只取年/月）。
+    返回 naive datetime（按本地时间理解，与 EXIF 无时区口径一致）。"""
     try:
         size = os.path.getsize(path)
     except OSError:
@@ -61,18 +64,28 @@ def _mp4_creation_ym(path):
                 base = datetime.datetime(1904, 1, 1, tzinfo=datetime.timezone.utc)
                 dt = base + datetime.timedelta(seconds=ts)
                 if 2000 <= dt.year <= 2030:
-                    return (dt.year, dt.month)
+                    return dt.replace(tzinfo=None)
             except Exception:
                 pass
             idx = buf.find(b"mvhd", idx + 4)
     return None
 
 
-def exif_datetime(path):
-    """读拍摄日期 (year, month)：照片读 EXIF DateTimeOriginal（无则 DateTime）；
-    视频读 mp4/mov mvhd creation_time。都读不到返回 None。
-    PIL 为懒加载（容器已装，pillow_heif 负责 HEIC）；任何失败返回 None，不抛错。
-    年份限定 2000–2030、月份 1–12，超出视为无效（相机时钟错）。"""
+def _mp4_creation_ym(path):
+    """向后兼容：mp4/mov mvhd creation_time -> (year, month)。"""
+    dt = _mp4_creation_dt(path)
+    return (dt.year, dt.month) if dt is not None else None
+
+
+def creation_datetime(path):
+    """读生成日期（全量 datetime）：照片读 EXIF DateTimeOriginal（无则
+    DateTime）；视频读 mp4/mov mvhd creation_time。都读不到返回 None。
+
+    0.3.0 新增（照片/视频改按日期组织）：返回 naive datetime（EXIF 本无
+    时区，按本地时间理解；mvhd 的 UTC 时间去时区标记后同样按本地时间
+    理解，与旧 exif_datetime 口径一致）。年份限定 2000–2030、月份 1–12，
+    超出视为无效（相机时钟错），调用方顺延到下一级日期来源。
+    PIL 为懒加载；任何失败返回 None，不抛错。"""
     if not path or not isinstance(path, str):
         return None
     ext = os.path.splitext(path)[1].lower()
@@ -90,20 +103,36 @@ def exif_datetime(path):
                 exif = im._getexif() or {}
                 raw = exif.get(36867) or exif.get(306)  # DateTimeOriginal / DateTime
                 if raw:
-                    parts = str(raw).replace("-", ":").split(":")
-                    if len(parts) >= 2:
-                        y, m = int(parts[0]), int(parts[1])
-                        if 2000 <= y <= 2030 and 1 <= m <= 12:
-                            return (y, m)
+                    # "2024:03:15 10:20:30"：先按空格分日期/时间两段再按 : 切
+                    # （直接按 : 切会得到 "15 10" 这种带空格的段）。
+                    raw_s = str(raw).strip().replace("-", ":")
+                    date_part, _, time_part = raw_s.partition(" ")
+                    dparts = date_part.split(":")
+                    tparts = (time_part.split(":") if time_part else []) + ["0", "0", "0"]
+                    if len(dparts) >= 3:
+                        y, mo, d = (int(x) for x in dparts[:3])
+                        h, mi, s = (int(x) for x in tparts[:3])
+                        if 2000 <= y <= 2030 and 1 <= mo <= 12:
+                            return datetime.datetime(y, mo, d, h, mi, s)
         except Exception:
             return None
         return None
     if ext in _VIDEO_EXTS:
         try:
-            return _mp4_creation_ym(path)
+            return _mp4_creation_dt(path)
         except Exception:
             return None
     return None
+
+
+def exif_datetime(path):
+    """读拍摄日期 (year, month)：照片读 EXIF DateTimeOriginal（无则 DateTime）；
+    视频读 mp4/mov mvhd creation_time。都读不到返回 None。
+    PIL 为懒加载（容器已装，pillow_heif 负责 HEIC）；任何失败返回 None，不抛错。
+    年份限定 2000–2030、月份 1–12，超出视为无效（相机时钟错）。
+    0.3.0：改为 creation_datetime() 的薄封装（逻辑只留一份）。"""
+    dt = creation_datetime(path)
+    return (dt.year, dt.month) if dt is not None else None
 
 
 def extract_year(name="", text="", mtime=None):
