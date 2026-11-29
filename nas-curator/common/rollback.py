@@ -95,6 +95,31 @@ def rollback_from_map(map_path, dry_run=False):
     return {"moved": moved, "missing": missing, "failed": failed}
 
 
+def _sync_files_after_rollback(conn, ops):
+    """0.2.8：回滚后 files 登记跟回原位。0.2.8 起归位即登记 files，
+    回滚只搬文件不改登记会留脏行（browse 搜到不存在的路径、dup 检测
+    get_file_by_sha 拿到错误的保留份地址）。只处理可证明的情形：
+    dst 已不存在且 src 已存在 → files.path 由 dst 改为 src；
+    dst 不存在但 src 也不存在（回滚时原位被占、改名 __n）时不动，
+    避免猜错路径。失败静默，不阻塞回滚本身。"""
+    try:
+        from . import db as _db
+        for o in ops:
+            dst, src = o["dst_path"], o["src_path"]
+            if os.path.exists(dst) or not os.path.exists(src):
+                continue
+            row = _db.get_file_by_path(conn, dst)
+            if row is None:
+                continue
+            conn.execute(
+                "UPDATE files SET path=?,"
+                " updated_at=strftime('%Y-%m-%dT%H:%M:%S', 'now') WHERE id=?",
+                (src, row["id"]))
+        conn.commit()
+    except Exception:
+        pass
+
+
 def rollback_from_batch(conn, batch_id, dry_run=False, mark=True):
     """0.2.6：按批号回滚某次批量移动（如一次重分类 apply），只回滚该批的
     operations 行，不连带 revert 同 plan_id 的旧移动。返回同 rollback_from_operations。
@@ -112,6 +137,7 @@ def rollback_from_batch(conn, batch_id, dry_run=False, mark=True):
                 moved_dsts.add(o["id"])
         for op_id in moved_dsts:
             _db.mark_rolled_back(conn, op_id)
+        _sync_files_after_rollback(conn, ops)
     return {"moved": moved, "missing": missing, "failed": failed,
             "batch_id": batch_id}
 
@@ -136,5 +162,6 @@ def rollback_from_operations(conn, plan_id, dry_run=False, mark=True):
                 moved_dsts.add(o["id"])
         for op_id in moved_dsts:
             _db.mark_rolled_back(conn, op_id)
+        _sync_files_after_rollback(conn, ops)
     return {"moved": moved, "missing": missing, "failed": failed,
             "plan_id": plan_id}

@@ -197,6 +197,14 @@ def _run_auto_apply(job_id: int, db_path: str, plan_id: int, thresholds=None):
         for op in operations:
             DB.add_operation(conn, plan_id, op["src_path"], op["dst_path"],
                              op.get("sha256"))
+        # 0.2.8 P0+P4：归位成功后登记 files + file_tags + file_text
+        # （失败不阻塞执行，见 common.register）。
+        from common import register as _REG
+        _by_src = {i.get("src"): i for i in todo}
+        for op in operations:
+            _REG.register_moved_file(conn, op["dst_path"],
+                                     _by_src.get(op["src_path"]) or {},
+                                     src_path=op["src_path"])
         for it in todo:
             for op in operations:
                 if op["src_path"] == it["src"]:

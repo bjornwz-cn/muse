@@ -257,10 +257,12 @@ def _persist_tags(conn, file_path, tags):
 
 
 def _execute_move(conn, review, src, dst, category, sha256, tags,
-                  batch_id=None):
+                  batch_id=None, auto_tags=None):
     """apply_plan 单条移动 + 写 operations + plan_item 置 done。
     返回 (moved, dst_path|失败原因)。
-    batch_id（0.2.6）：批量移动的批号，写进 operations.batch_id 供按批回滚。"""
+    batch_id（0.2.6）：批量移动的批号，写进 operations.batch_id 供按批回滚。
+    auto_tags：复核 payload 里的分类器标签（plan-item tags）；0.2.8 P0
+    归位后登记用。tags（用户给的）仍走 _persist_tags（source='manual'）。"""
     from curator_core import engine as CE
     item = {"src": src, "dst": dst, "action": "move",
             "category": category or "06-其他", "sha256": sha256 or ""}
@@ -274,6 +276,18 @@ def _execute_move(conn, review, src, dst, category, sha256, tags,
     op = operations[0]
     DB.add_operation(conn, review.get("plan_id"), op["src_path"], op["dst_path"],
                      op.get("sha256"), batch_id=batch_id)
+    # 0.2.8 P0+P4：归位成功后登记 files + file_tags + file_text。
+    # 登记失败不阻塞裁定；登记后 _persist_tags 的门自动通（文件已在 files 表）。
+    try:
+        from common import register as _REG
+        ext = os.path.splitext(op["dst_path"])[1].lower()
+        _REG.register_moved_file(conn, op["dst_path"], {
+            "kind": "media" if ext in RT.MEDIA_EXTS else "document",
+            "tags": list(auto_tags or []),
+            "sha256": op.get("sha256") or "",
+            "dst": op["dst_path"]}, src_path=op["src_path"])
+    except Exception:
+        pass
     # 0.2.6 P0-B：给移动后的新路径写“已裁决”指纹（payload.moved_to），供
     # _ReviewSkipper 与 has_review_for_src 识别，防止已裁决文件被重新分类。
     try:
@@ -330,7 +344,8 @@ def decide_one(conn, review_id: int, decision: str, body: DecideBody | None = No
         moved, res = _execute_move(
             conn, review, src, dst,
             payload.get("category") or DUP_CATEGORY,
-            payload.get("sha256") or "", tags, batch_id=batch_id)
+            payload.get("sha256") or "", tags, batch_id=batch_id,
+            auto_tags=payload.get("tags") or [])
         if not moved:
             return {"ok": True, "id": review_id, "moved": False, "note": res}
         return {"ok": True, "id": review_id, "moved": True, "dst": res,
@@ -356,7 +371,8 @@ def decide_one(conn, review_id: int, decision: str, body: DecideBody | None = No
         conn, review, src, dst,
         (body.category if body and body.category
          else payload.get("category") or "06-其他"),
-        payload.get("sha256") or "", tags, batch_id=batch_id)
+        payload.get("sha256") or "", tags, batch_id=batch_id,
+        auto_tags=payload.get("tags") or [])
     if not moved:
         return {"ok": True, "id": review_id, "moved": False, "note": res}
     return {"ok": True, "id": review_id, "moved": True, "dst": res}
