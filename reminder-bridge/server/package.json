@@ -1,0 +1,13 @@
+{
+  "name": "reminder-bridge-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Reminder Bridge 指令信箱（零依赖 Node 实现）",
+  "main": "node-server.js",
+  "scripts": {
+    "start": "node node-server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

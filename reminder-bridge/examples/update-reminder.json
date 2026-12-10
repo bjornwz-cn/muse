@@ -1,0 +1,9 @@
+{
+  "type": "reminder.update",
+  "payload": {
+    "targetId": "把上一条回执里的 ekIdentifier 填在这里",
+    "title": "向杨旭提交工资总额测算表（改到 11:00）",
+    "dueAt": "2026-12-11T11:00:00+08:00",
+    "alarms": [{ "minutesBefore": 15 }]
+  }
+}

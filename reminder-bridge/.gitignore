@@ -1,0 +1,5 @@
+server/data/
+server/node_modules/
+*.xcuserstate
+xcuserdata/
+.DS_Store
